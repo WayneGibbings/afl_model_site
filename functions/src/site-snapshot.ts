@@ -194,11 +194,69 @@ export interface RawSiteSnapshotInput {
   accuracyRows: Array<Record<string, unknown>>;
 }
 
+// Predictions "as published": for each game, the last prediction generated before
+// kickoff (from prediction_history), falling back to the preseason snapshot for games
+// played before history collection began, then to gold_predictions as a last resort.
+// gold_predictions alone is rewritten on every pipeline run, so a model retrain would
+// otherwise retroactively change tips for games already played.
+const effectivePredictionsCtes = (season: number) => `
+    published_history AS (
+      SELECT
+        h.date,
+        h.home_team,
+        h.away_team,
+        h.predicted_winner,
+        h.predicted_margin,
+        h.home_win_probability,
+        h.home_elo,
+        h.away_elo,
+        h.elo_diff,
+        ROW_NUMBER() OVER (
+          PARTITION BY h.date, h.home_team, h.away_team
+          ORDER BY h.predicted_at DESC
+        ) AS rn
+      FROM dev_afl.afl_tipping.prediction_history h
+      WHERE h.season = ${season}
+        AND h.predicted_at < COALESCE(h.kickoff_time_utc, TIMESTAMP(h.date))
+    ),
+    published AS (
+      SELECT * FROM published_history WHERE rn = 1
+    ),
+    effective_predictions AS (
+      SELECT
+        p.round,
+        p.date,
+        p.kickoff_time_utc,
+        p.kickoff_time_local,
+        p.kickoff_tz_offset,
+        p.home_team,
+        p.away_team,
+        p.venue,
+        COALESCE(ph.predicted_winner, ps.predicted_winner, p.predicted_winner)                   AS predicted_winner,
+        COALESCE(ph.predicted_margin, ps.predicted_margin, p.predicted_margin)                   AS predicted_margin,
+        COALESCE(ph.home_win_probability, ps.home_win_probability, p.home_win_probability)       AS home_win_probability,
+        COALESCE(ph.home_elo, ps.home_elo, p.home_elo)                                           AS home_elo,
+        COALESCE(ph.away_elo, ps.away_elo, p.away_elo)                                           AS away_elo,
+        COALESCE(ph.elo_diff, ps.elo_diff, p.elo_diff)                                           AS elo_diff
+      FROM dev_afl.afl_tipping.gold_predictions p
+      LEFT JOIN published ph
+        ON  ph.date = p.date
+        AND ph.home_team = p.home_team
+        AND ph.away_team = p.away_team
+      LEFT JOIN dev_afl.afl_tipping.predictions_preseason_snapshot ps
+        ON  ps.season = p.season
+        AND ps.date = p.date
+        AND ps.home_team = p.home_team
+        AND ps.away_team = p.away_team
+      WHERE p.season = ${season}
+    )`;
+
 export const siteSnapshotQueries = {
   currentSeason: `SELECT MAX(season) AS season FROM dev_afl.afl_tipping.gold_predictions LIMIT 1`,
   predictionsLastUpdated: `SELECT MAX(predicted_at) AS last_updated FROM dev_afl.afl_tipping.gold_predictions`,
   upcomingPredictions: (season: number) => `
-    WITH season_predictions AS (
+    WITH ${effectivePredictionsCtes(season)},
+    season_predictions AS (
       SELECT
         p.round,
         p.date,
@@ -213,6 +271,7 @@ export const siteSnapshotQueries = {
         m.margin                                        AS actual_margin,
         CASE
           WHEN m.winner IS NULL THEN NULL
+          WHEN m.winner = 'Draw' THEN TRUE
           ELSE CAST(p.predicted_winner = m.winner AS BOOLEAN)
         END                                             AS tip_correct,
         CASE
@@ -230,13 +289,12 @@ export const siteSnapshotQueries = {
           WHEN p.round LIKE 'Round %'    THEN CAST(SUBSTR(p.round, 7) AS INT)
           ELSE 999
         END                                             AS round_order
-      FROM dev_afl.afl_tipping.gold_predictions p
+      FROM effective_predictions p
       LEFT JOIN dev_afl.afl_tipping.silver_matches m
-        ON  m.season = p.season
+        ON  m.season = ${season}
         AND m.date = p.date
         AND m.home_team = p.home_team
         AND m.away_team = p.away_team
-      WHERE p.season = ${season}
     )
     SELECT
       u.round,
@@ -434,7 +492,8 @@ export const siteSnapshotQueries = {
     ORDER BY position
   `,
   accuracy: (season: number) => `
-    WITH completed AS (
+    WITH ${effectivePredictionsCtes(season)},
+    completed AS (
       SELECT
         p.round                                                         AS round_label,
         CASE
@@ -442,7 +501,10 @@ export const siteSnapshotQueries = {
           WHEN p.round LIKE 'Round %'        THEN CAST(SUBSTR(p.round, 7) AS INT)
           ELSE 99
         END                                                             AS round_order,
-        CAST(p.predicted_winner = m.winner AS INT)                      AS correct,
+        CASE
+          WHEN m.winner = 'Draw' THEN 1
+          ELSE CAST(p.predicted_winner = m.winner AS INT)
+        END                                                             AS correct,
         ABS(p.predicted_margin - m.margin)                              AS margin_error,
         CASE
           WHEN m.winner = m.home_team
@@ -457,13 +519,12 @@ export const siteSnapshotQueries = {
         p.away_team,
         p.predicted_winner,
         m.winner                                                        AS actual_winner
-      FROM dev_afl.afl_tipping.gold_predictions p
+      FROM effective_predictions p
       JOIN dev_afl.afl_tipping.silver_matches m
-        ON  p.season = m.season
+        ON  m.season = ${season}
         AND p.date = m.date
         AND p.home_team = m.home_team
         AND p.away_team = m.away_team
-      WHERE p.season = ${season}
     ),
     by_round AS (
       SELECT
